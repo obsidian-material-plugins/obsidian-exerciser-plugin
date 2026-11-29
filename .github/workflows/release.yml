@@ -1,17 +1,16 @@
-name: Release Obsidian plugin
+name: Prepare draft Obsidian release
 
 on:
     push:
         tags:
-            - '*'
+            - '[0-9]*'
+
+permissions:
+    contents: read
 
 jobs:
-    build:
+    verify:
         runs-on: ubuntu-latest
-        permissions:
-            contents: write
-            id-token: write
-            attestations: write
         steps:
             - uses: actions/checkout@v6
               with:
@@ -23,42 +22,68 @@ jobs:
                   node-version: 24
                   cache: 'npm'
 
-            - name: Verify release version
+            - name: Verify release identity and branch provenance
               shell: bash
+              env:
+                  RELEASE_BRANCH: ${{ github.event.repository.default_branch }}
+                  RELEASE_TAG: ${{ github.ref_name }}
               run: |
-                  git fetch origin main
-                  git merge-base --is-ancestor HEAD origin/main
-                  package_version="$(node -p "require('./package.json').version")"
-                  manifest_version="$(node -p "require('./manifest.json').version")"
-                  if [ "$GITHUB_REF_NAME" != "$package_version" ] || [ "$package_version" != "$manifest_version" ]; then
-                    echo "::error::Tag, package version, and manifest version must match exactly"
-                    exit 1
-                  fi
+                  node --input-type=commonjs <<'NODE'
+                  const assert = require('node:assert/strict')
+                  const pkg = require('./package.json')
+                  const manifest = require('./manifest.json')
+                  const versions = require('./versions.json')
+                  const tag = process.env.RELEASE_TAG
+                  const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+                  assert.match(tag, version, 'Use an exact numeric release tag.')
+                  assert.equal(pkg.name, 'obsidian-exerciser-plugin')
+                  assert.equal(manifest.id, 'exerciser')
+                  assert.equal(pkg.version, tag, 'Tag and package version must agree.')
+                  assert.equal(manifest.version, tag, 'Tag and manifest version must agree.')
+                  assert.match(manifest.minAppVersion, version, 'Declare an exact minimum host version.')
+                  assert.equal(versions[tag], manifest.minAppVersion, 'Declare the matching minimum host version in versions.json.')
+                  NODE
+                  git check-ref-format "refs/heads/$RELEASE_BRANCH"
+                  test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+                  git merge-base --is-ancestor HEAD "refs/remotes/origin/$RELEASE_BRANCH"
+                  test -z "$(git status --porcelain --untracked-files=all)"
 
             - name: Build plugin
               run: |
                   npm ci
                   npm run check
 
-            - name: Check for optional styles
-              id: styles
-              run: |
-                  [ -f styles.css ] && echo "exists=true" >> "$GITHUB_OUTPUT" || echo "exists=false" >> "$GITHUB_OUTPUT"
-
-            - name: Attest build provenance
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: plugin-release
+                  path: |
+                      main.js
+                      manifest.json
+                      styles.css
+                  if-no-files-found: error
+    draft:
+        needs: verify
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+            id-token: write
+            attestations: write
+            artifact-metadata: write
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  name: plugin-release
+            - name: Attest all release assets
               uses: actions/attest@v4
               with:
                   subject-path: |
                       main.js
-                      ${{ steps.styles.outputs.exists == 'true' && 'styles.css' || '' }}
+                      manifest.json
+                      styles.css
 
-            - name: Create release
+            - name: Create draft for review
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-              run: |
-                  tag="${GITHUB_REF#refs/tags/}"
-
-                  gh release create "$tag" \
-                    --verify-tag \
-                    --title="$tag" \
-                    main.js manifest.json ${{ steps.styles.outputs.exists == 'true' && 'styles.css' || '' }}
+                  GH_REPO: ${{ github.repository }}
+                  RELEASE_TAG: ${{ github.ref_name }}
+              run: gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --draft --verify-tag main.js manifest.json styles.css

@@ -4,12 +4,13 @@ import {
 	MarkdownRenderChild,
 	sanitizeHTMLToDom,
 	setIcon,
-	TFile,
+	Setting,
 } from 'obsidian';
-import type { ExerciseFenceConfig, ExerciseOutputExample, ViewerFile } from '../types';
-import { loadExercise, type LoadedExercise, viewerKindForExtension } from '../vault-service';
-import { ComparisonModal } from './comparison';
-import { TextPromptModal } from './modals';
+import { createSettingsSurface } from '@obsidian-material-plugins/obsidian-ui';
+import type { SettingsSurface } from '@obsidian-material-plugins/obsidian-ui';
+import type { ExerciseFenceConfig, ViewerFile } from '../types';
+import { loadExercise, type LoadedExercise } from '../vault-service';
+import { resolveExpectedOutput } from '../expected-output';
 
 interface PrismApi {
 	languages: Record<string, unknown>;
@@ -24,8 +25,25 @@ declare global {
 
 export interface ViewerHost {
 	app: App;
-	startCopy(exercise: string): Promise<void>;
-	createMissingExercise(exercise: string): Promise<void>;
+	startCopy(exercise: string, origin?: HTMLElement): Promise<void>;
+	createMissingExercise(
+		exercise: string,
+		assertActive: () => void,
+	): Promise<void>;
+	openProjectSettings(exercise: string, origin?: HTMLElement): void;
+	addProjectContent(
+		exercise: string,
+		mode: 'file' | 'folder' | 'import',
+		assertActive: () => void,
+	): Promise<void>;
+	openComparison(
+		exercise: string,
+		source: string,
+		example: number,
+		origin?: HTMLElement,
+	): void;
+	trackViewer(viewer: MarkdownRenderChild): () => void;
+	assertRunning(): void;
 }
 
 const languageByExtension: Record<string, string> = {
@@ -69,9 +87,14 @@ const renderHighlightedCode = (
 ) => {
 	const source = file.content ?? '';
 	const language = languageByExtension[file.extension] ?? 'plain';
-	const grammar = window.Prism?.languages[language];
-	const highlight = exercise.manifest.highlights.find((item) => item.source === file.path);
-	const annotations = exercise.manifest.annotations.filter((item) => item.source === file.path);
+	const prism = (target.ownerDocument.defaultView as Window | null)?.Prism;
+	const grammar = prism?.languages[language];
+	const highlight = exercise.manifest.highlights.find(
+		(item) => item.source === file.path,
+	);
+	const annotations = exercise.manifest.annotations.filter(
+		(item) => item.source === file.path,
+	);
 	const lines = source.split('\n');
 	const pre = target.createEl('pre', { cls: 'exerciser-source' });
 	lines.forEach((line, index) => {
@@ -79,10 +102,13 @@ const renderHighlightedCode = (
 		const row = pre.createDiv('exerciser-source-line');
 		row.createSpan({ cls: 'exerciser-line-number', text: String(number) });
 		const code = row.createEl('code');
-		if (grammar && window.Prism) {
-			code.append(sanitizeHTMLToDom(window.Prism.highlight(line || ' ', grammar, language)));
-		}
-		else code.textContent = line || ' ';
+		if (grammar && prism) {
+			code.append(
+				sanitizeHTMLToDom(
+					prism.highlight(line || ' ', grammar, language),
+				),
+			);
+		} else code.textContent = line || ' ';
 		if (highlight) {
 			row.addClass('is-dim');
 			for (const range of highlight.ranges) {
@@ -90,16 +116,24 @@ const renderHighlightedCode = (
 				if (number >= start! && number <= end!) {
 					row.removeClass('is-dim');
 					row.addClass('is-highlighted');
-					if (range.accent) row.style.setProperty('--exerciser-accent', range.accent);
+					if (range.accent)
+						row.style.setProperty(
+							'--exerciser-accent',
+							range.accent,
+						);
 				}
 			}
 		}
 		if (annotations.some((item) => item.line === number)) {
 			row.addClass('is-annotated');
-			const marker = row.createSpan({ cls: 'exerciser-line-annotation', text: 'ⓘ' });
+			const marker = row.createSpan({
+				cls: 'exerciser-line-annotation',
+				text: 'ⓘ',
+			});
 			marker.setAttribute(
 				'aria-label',
-				annotations.find((item) => item.line === number)?.text ?? 'Annotation',
+				annotations.find((item) => item.line === number)?.text ??
+					'Annotation',
 			);
 		}
 	});
@@ -108,12 +142,20 @@ const renderHighlightedCode = (
 const renderMedia = (target: HTMLElement, file: ViewerFile) => {
 	const media = target.createDiv('exerciser-media');
 	if (file.kind === 'image') {
-		media.createEl('img', { attr: { src: file.resourceUrl ?? '', alt: file.name } });
+		media.createEl('img', {
+			attr: { src: file.resourceUrl ?? '', alt: file.name },
+		});
 	} else if (file.kind === 'audio') {
-		media.createEl('audio', { attr: { src: file.resourceUrl ?? '', controls: 'true' } });
+		media.createEl('audio', {
+			attr: { src: file.resourceUrl ?? '', controls: 'true' },
+		});
 	} else if (file.kind === 'video') {
 		media.createEl('video', {
-			attr: { src: file.resourceUrl ?? '', controls: 'true', preload: 'metadata' },
+			attr: {
+				src: file.resourceUrl ?? '',
+				controls: 'true',
+				preload: 'metadata',
+			},
 		});
 	} else if (file.kind === 'pdf') {
 		media.createEl('iframe', {
@@ -124,8 +166,9 @@ const renderMedia = (target: HTMLElement, file: ViewerFile) => {
 		media.createEl('p', {
 			text:
 				file.kind === 'oversized'
-					? 'This file exceeds the configured preview limit.'
-					: 'Preview unavailable',
+					? 'This file exceeds the configured preview limit. Review project settings for the optional bypass.'
+					: (file.issue ??
+						'This file type has no inline preview. Download it to open in a suitable application.'),
 		});
 		media.createEl('p', {
 			cls: 'exerciser-muted',
@@ -142,55 +185,19 @@ const renderMedia = (target: HTMLElement, file: ViewerFile) => {
 	}
 };
 
-const renderTree = (
-	target: HTMLElement,
-	files: ViewerFile[],
-	onSelect: (path: string) => void,
-) => {
-	interface Branch {
-		[name: string]: Branch | ViewerFile;
-	}
-	const tree: Branch = {};
-	for (const file of files) {
-		let cursor = tree;
-		const parts = file.path.split('/');
-		parts.forEach((part, index) => {
-			if (index === parts.length - 1) cursor[part] = file;
-			else {
-				cursor[part] ??= {};
-				cursor = cursor[part] as Branch;
-			}
-		});
-	}
-	const branch = (container: HTMLElement, value: Branch) => {
-		const list = container.createEl('ul');
-		Object.keys(value)
-			.sort()
-			.forEach((name) => {
-				const item = list.createEl('li');
-				const child = value[name]!;
-				if (typeof (child as ViewerFile).path === 'string') {
-					const file = child as ViewerFile;
-					const button = item.createEl('button', { text: name });
-					button.dataset.path = file.path;
-					button.addEventListener('click', () => onSelect(file.path));
-				} else {
-					const details = item.createEl('details', { attr: { open: 'true' } });
-					details.createEl('summary', { text: name });
-					branch(details, child as Branch);
-				}
-			});
-	};
-	branch(target, tree);
-};
-
 class ExerciseViewerChild extends MarkdownRenderChild {
 	private exercise: LoadedExercise | null = null;
 	private selected = '';
-	private openTabs: string[] = [];
 	private raw = false;
 	private wrap: boolean;
-
+	private alive = false;
+	private revision = 0;
+	private outputRevision = 0;
+	private refreshTimer: number | null = null;
+	private surface: SettingsSurface<Setting> | null = null;
+	private status: HTMLElement | null = null;
+	private readonly examples = new Map<string, number>();
+	private readonly id = 'exercise-' + crypto.randomUUID();
 	constructor(
 		container: HTMLElement,
 		private readonly host: ViewerHost,
@@ -199,273 +206,545 @@ class ExerciseViewerChild extends MarkdownRenderChild {
 		super(container);
 		this.wrap = fence['word-wrap'];
 	}
-
-	onload() {
+	onload(): void {
+		this.alive = true;
+		this.register(this.host.trackViewer(this));
+		const refresh = (file: { path: string }, previous?: string) => {
+			const relevant = (path: string) =>
+				path === 'assets/exercises/' + this.fence.exercise ||
+				path.startsWith(
+					'assets/exercises/' + this.fence.exercise + '/',
+				) ||
+				path === (this.exercise?.previewSource.path ?? 'index.md') ||
+				path ===
+					this.host.app.vault.configDir + '/plugin-settings.json';
+			if (relevant(file.path) || (previous && relevant(previous)))
+				this.scheduleRefresh();
+		};
+		this.registerEvent(this.host.app.vault.on('create', refresh));
+		this.registerEvent(this.host.app.vault.on('modify', refresh));
+		this.registerEvent(this.host.app.vault.on('delete', refresh));
+		this.registerEvent(this.host.app.vault.on('rename', refresh));
 		void this.render();
 	}
-
-	private async render() {
+	private assertActive = (): void => {
+		if (!this.alive)
+			throw new Error(
+				'This exercise viewer was closed. Reopen it before continuing.',
+			);
+		this.host.assertRunning();
+	};
+	private scheduleRefresh(): void {
+		if (!this.alive) return;
+		const view = this.containerEl.ownerDocument.defaultView!;
+		if (this.refreshTimer !== null) view.clearTimeout(this.refreshTimer);
+		this.refreshTimer = view.setTimeout(() => {
+			this.refreshTimer = null;
+			void this.render();
+		}, 300);
+	}
+	private focusKey(): string | undefined {
+		const active = this.containerEl.ownerDocument
+			.activeElement as HTMLElement | null;
+		return active && this.containerEl.contains(active)
+			? active.dataset.focusKey
+			: undefined;
+	}
+	private restoreFocus(key?: string): void {
+		if (!key) return;
+		Array.from(
+			this.containerEl.querySelectorAll<HTMLElement>('[data-focus-key]'),
+		)
+			.find((element) => element.dataset.focusKey === key)
+			?.focus({ preventScroll: true });
+	}
+	private clear(): void {
+		this.outputRevision++;
+		this.surface?.dispose();
+		this.surface = null;
+		this.status = null;
 		this.containerEl.empty();
-		this.containerEl.addClass('obsidian-exerciser-viewer', `layout-${this.fence.layout}`);
+	}
+	private async render(): Promise<void> {
+		if (!this.alive) return;
+		const revision = ++this.revision;
+		const focus = this.focusKey();
+		this.containerEl.addClass(
+			'obsidian-exerciser-viewer',
+			'exerciser-viewer-0-1-1-preview-2',
+		);
+		this.containerEl.setAttribute('aria-busy', 'true');
 		try {
-			this.exercise = await loadExercise(this.host.app, this.fence.exercise);
+			const exercise = await loadExercise(
+				this.host.app,
+				this.fence.exercise,
+			);
+			if (!this.alive || revision !== this.revision) return;
+			this.exercise = exercise;
+			this.clear();
+			if (!exercise) {
+				this.recovery(
+					'Exercise folder not found',
+					'Missing vault project: assets/exercises/' +
+						this.fence.exercise +
+						'/. Create an empty project here, or correct the exercise name in this viewer placement.',
+				);
+				this.surface!.action({
+					name: 'Create this vault project',
+					label: 'Create empty exercise folder',
+					run: async () => {
+						this.assertActive();
+						await this.host.createMissingExercise(
+							this.fence.exercise,
+							this.assertActive,
+						);
+						await this.render();
+					},
+				});
+				return;
+			}
+			if (!exercise.files.length) {
+				this.renderEmpty();
+				return;
+			}
+			const paths = exercise.files.map((file) => file.path);
+			if (!paths.includes(this.selected))
+				this.selected =
+					this.fence.entrypoint &&
+					paths.includes(this.fence.entrypoint)
+						? this.fence.entrypoint
+						: paths[0]!;
+			this.renderViewer();
+			this.restoreFocus(focus);
 		} catch (error) {
-			const state = this.containerEl.createDiv('exerciser-state');
-			state.createEl('strong', { text: 'Exercise preview could not load' });
-			state.createEl('p', {
-				text: error instanceof Error ? error.message : String(error),
-			});
-			state.createEl('button', { text: 'Retry' }).addEventListener('click', () => {
-				void this.render();
-			});
-			return;
+			if (!this.alive || revision !== this.revision) return;
+			this.clear();
+			this.recovery(
+				'Exercise preview could not load',
+				`assets/exercises/${this.fence.exercise}/.exercise.yml · ${error instanceof Error ? error.message : String(error)} Repair the project settings file, then refresh.`,
+			);
+			const review = this.surface!
+				.row({ name: 'Project settings' })
+				.addAction({
+					label: 'Review project settings',
+					run: () => {
+						this.assertActive();
+						this.host.openProjectSettings(
+							this.fence.exercise,
+							review.button.buttonEl,
+						);
+					},
+				});
+		} finally {
+			if (this.alive && revision === this.revision)
+				this.containerEl.removeAttribute('aria-busy');
 		}
-		if (!this.exercise) {
-			const state = this.containerEl.createDiv('exerciser-state');
-			state.createEl('p', { text: 'Exercise folder not found.' });
-			const create = state.createEl('button', { text: 'Create exercise', cls: 'mod-cta' });
-			create.addEventListener('click', () => {
-				void this.host.createMissingExercise(this.fence.exercise).then(() => this.render());
-			});
-			return;
-		}
-		if (!this.exercise.files.length) {
-			this.renderEmpty();
-			return;
-		}
-		this.selected =
-			(this.fence.entrypoint &&
-				this.exercise.files.some((file) => file.path === this.fence.entrypoint) &&
-				this.fence.entrypoint) ||
-			this.exercise.files[0]!.path;
-		this.openTabs = [this.selected];
-		this.renderViewer();
 	}
-
-	private renderEmpty() {
-		const state = this.containerEl.createDiv('exerciser-state');
-		state.createEl('strong', { text: 'This exercise is empty' });
-		state.createEl('p', { text: 'Add the first file or folder.' });
-		const actions = state.createDiv('exerciser-empty-actions');
-		const createFile = actions.createEl('button', { text: 'Create file' });
-		createFile.addEventListener('click', () =>
-			new TextPromptModal(this.host.app, 'Create file', 'Main.java', 'Create', async (name) => {
-				await this.host.app.vault.create(`${this.exercise!.root}/${name}`, '');
-				await this.render();
-			}).open(),
+	private recovery(title: string, description: string): void {
+		this.surface = createSettingsSurface(
+			this.containerEl.createDiv('exerciser-state'),
+			{ Setting, title, description },
 		);
-		const createFolder = actions.createEl('button', { text: 'Create folder' });
-		createFolder.addEventListener('click', () =>
-			new TextPromptModal(this.host.app, 'Create folder', 'src', 'Create', async (name) => {
-				await this.host.app.vault.createFolder(`${this.exercise!.root}/${name}`);
-				await this.render();
-			}).open(),
-		);
-		const importButton = actions.createEl('button', { text: 'Import' });
-		const input = actions.createEl('input', { type: 'file', attr: { multiple: 'true' } });
-		input.addClass('exerciser-file-input');
-		importButton.addEventListener('click', () => input.click());
-		input.addEventListener('change', () => {
-			void (async () => {
-				for (const file of Array.from(input.files ?? [])) {
-					await this.host.app.vault.createBinary(
-						`${this.exercise!.root}/${file.name}`,
-						await file.arrayBuffer(),
-					);
-				}
-				await this.render();
-			})();
-		});
-		['Copy', 'Move', 'Delete'].forEach((label) => {
-			const button = actions.createEl('button', { text: label });
-			button.disabled = true;
-			button.title = 'Select a file first';
+		this.surface.action({
+			name: 'Preview',
+			label: 'Refresh preview',
+			run: () => this.render(),
 		});
 	}
-
-	private renderViewer() {
+	private renderEmpty(): void {
+		const exercise = this.exercise!;
+		const filtered = exercise.sourceFileCount > 0;
+		this.recovery(
+			filtered
+				? 'No files visible in this preview'
+				: 'This exercise has no source files',
+			filtered
+				? `${exercise.root}/ · ${exercise.hiddenCount} hidden from preview, ${exercise.excludedCount} excluded from publishing and copies. Hidden files remain in copies; project settings are never shown.`
+				: `${exercise.root}/ · Add a source file. Empty folders and .exercise.yml are not preview files.`,
+		);
+		const manage = this.surface!
+			.row({ name: 'File inclusion' })
+			.addAction({
+				label: 'Manage project settings',
+				run: () => {
+					this.assertActive();
+					this.host.openProjectSettings(exercise.name, manage.button.buttonEl);
+				},
+			});
+		if (filtered && exercise.hiddenCount > 0) {
+			const copy = this.surface!
+				.row({ name: 'External working copy' })
+				.addAction({
+					label: 'Copy exercise to folder',
+					run: () => {
+						this.assertActive();
+						return this.host.startCopy(exercise.name, copy.button.buttonEl);
+					},
+				});
+		}
+		if (!filtered) {
+			for (const [mode, label] of [
+				['file', 'Create empty file'],
+				['folder', 'Create folder'],
+				['import', 'Import selected files…'],
+			] as const)
+				this.surface!.action({
+					name: 'Add to this vault project',
+					label,
+					run: () => {
+						this.assertActive();
+						return this.host.addProjectContent(
+							exercise.name,
+							mode,
+							this.assertActive,
+						);
+					},
+				});
+		}
+	}
+	private captionButton(
+		parent: HTMLElement,
+		icon: string,
+		label: string,
+		action: (button: HTMLButtonElement) => unknown,
+	): HTMLButtonElement {
+		const button = parent.createEl('button', {
+			attr: { 'aria-label': label },
+		});
+		setIcon(button.createSpan({ attr: { 'aria-hidden': 'true' } }), icon);
+		button.createSpan({ text: label });
+		button.dataset.focusKey = label;
+		button.addEventListener('click', () => {
+			void this.run(button, () => action(button));
+		});
+		return button;
+	}
+	private async run(
+		button: HTMLButtonElement,
+		action: () => unknown,
+	): Promise<void> {
+		if (button.disabled || !this.alive) return;
+		button.disabled = true;
+		button.setAttribute('aria-busy', 'true');
+		try {
+			this.assertActive();
+			await action();
+		} catch (error) {
+			if (this.alive && this.status?.isConnected)
+				this.status.textContent =
+					error instanceof Error ? error.message : String(error);
+		} finally {
+			if (this.alive && button.isConnected) {
+				button.disabled = false;
+				button.removeAttribute('aria-busy');
+			}
+		}
+	}
+	private renderViewer(): void {
+		const exercise = this.exercise!;
 		const titlebar = this.containerEl.createDiv('exerciser-titlebar');
-		titlebar.createEl('code', { text: this.exercise!.name });
-		const copy = titlebar.createEl('button', { text: 'Copy exercise', cls: 'mod-cta' });
-		setIcon(copy, 'copy');
-		copy.addEventListener('click', () => void this.host.startCopy(this.exercise!.name));
+		titlebar.createEl('code', { text: exercise.name });
+		this.captionButton(titlebar, 'copy', 'Copy exercise to folder', (button) =>
+			this.host.startCopy(exercise.name, button),
+		).addClass('mod-cta');
+		this.captionButton(titlebar, 'settings', 'Project settings', (button) =>
+			this.host.openProjectSettings(exercise.name, button),
+		);
+		this.captionButton(titlebar, 'refresh-cw', 'Refresh preview', () =>
+			this.render(),
+		);
+		this.status = this.containerEl.createDiv({
+			cls: 'exerciser-viewer-status',
+			attr: { role: 'status', 'aria-live': 'polite' },
+		});
+		this.status.textContent = `${exercise.root}/ · ${exercise.files.length} visible files · preview limit ${formatBytes(exercise.previewLimit)} (${exercise.previewSource.state}, ${exercise.previewSource.path})${exercise.manifest.preview['ignore-size-limit'] ? ' · project bypass on' : ''}`;
+		if (exercise.previewSource.issue)
+			this.containerEl.createEl('p', {
+				cls: 'exerciser-viewer-status',
+				text: exercise.previewSource.issue,
+			});
 		const shell = this.containerEl.createDiv('exerciser-shell');
-		const tree = shell.createEl('aside', { cls: 'exerciser-tree' });
-		tree.createEl('strong', { text: this.exercise!.name });
-		renderTree(tree.createDiv(), this.exercise!.files, (file) => this.select(file));
 		const main = shell.createDiv('exerciser-main');
-		main.createDiv('exerciser-tabs');
-		const selector = main.createEl('select', { cls: 'exerciser-selector' });
-		this.exercise!.files.forEach((file) => selector.createEl('option', { text: file.path, value: file.path }));
+		const selector = main.createEl('select', {
+			cls: 'exerciser-selector',
+			attr: { 'aria-label': 'Exercise file' },
+		});
+		selector.dataset.focusKey = 'selector';
+		selector.setAttribute('aria-controls', this.id + '-preview');
+		exercise.files.forEach((file) =>
+			selector.createEl('option', { text: file.path, value: file.path }),
+		);
 		selector.addEventListener('change', () => this.select(selector.value));
 		main.createDiv('exerciser-preview-header');
-		main.createDiv('exerciser-preview');
+		main.createDiv({
+			cls: 'exerciser-preview',
+			attr: { role: 'region', id: this.id + '-preview', tabindex: '0' },
+		});
 		main.createDiv('exerciser-notes');
 		main.createDiv('exerciser-output');
 		this.update();
 	}
-
-	private select(file: string) {
+	private select(file: string): void {
+		if (
+			!this.alive ||
+			!this.exercise?.files.some((item) => item.path === file)
+		)
+			return;
 		this.selected = file;
-		if (!this.openTabs.includes(file)) this.openTabs.push(file);
 		this.update();
 	}
-
-	private update() {
-		if (!this.exercise) return;
-		const file = this.exercise.files.find((item) => item.path === this.selected);
+	private update(focus = this.focusKey()): void {
+		if (!this.alive || !this.exercise) return;
+		const exercise = this.exercise;
+		const file = exercise.files.find((item) => item.path === this.selected);
 		if (!file) return;
 		this.containerEl.toggleClass('is-wrapped', this.wrap);
 		this.containerEl.toggleClass('is-raw', this.raw);
-		const tabs = this.containerEl.querySelector<HTMLElement>('.exerciser-tabs')!;
-		tabs.empty();
-		for (const path of this.openTabs) {
-			const tabFile = this.exercise.files.find((item) => item.path === path);
-			const tab = tabs.createEl('button', { text: tabFile?.name ?? path });
-			tab.toggleClass('is-active', path === this.selected);
-			tab.addEventListener('click', () => this.select(path));
-			const close = tab.createSpan({ text: '×' });
-			close.addEventListener('click', (event) => {
-				event.stopPropagation();
-				if (this.openTabs.length === 1) return;
-				const index = this.openTabs.indexOf(path);
-				this.openTabs.splice(index, 1);
-				if (this.selected === path) this.selected = this.openTabs[Math.max(0, index - 1)]!;
-				this.update();
-			});
-		}
-		const selector = this.containerEl.querySelector<HTMLSelectElement>('.exerciser-selector')!;
+		const selector = this.containerEl.querySelector<HTMLSelectElement>(
+			'.exerciser-selector',
+		)!;
 		selector.value = this.selected;
-		const header = this.containerEl.querySelector<HTMLElement>('.exerciser-preview-header')!;
+		const header = this.containerEl.querySelector<HTMLElement>(
+			'.exerciser-preview-header',
+		)!;
 		header.empty();
 		header.createEl('code', { text: file.path });
 		const toolbar = header.createDiv('exerciser-toolbar');
-		this.toolbarButton(toolbar, 'copy', 'Copy file contents', async () => {
-			if (file.content !== undefined) await navigator.clipboard.writeText(file.content);
-		});
-		this.toolbarButton(toolbar, 'download', 'Download this file', () => {
-			if (file.resourceUrl) window.open(file.resourceUrl);
-			else if (file.content !== undefined) {
-				const link = document.body.createEl('a');
-				link.href = URL.createObjectURL(new Blob([file.content], { type: 'text/plain' }));
+		const copy = this.toolbarButton(
+			toolbar,
+			'copy',
+			'Copy file contents',
+			async () => {
+				await this.containerEl.ownerDocument.defaultView!.navigator.clipboard.writeText(
+					file.content!,
+				);
+				if (this.status)
+					this.status.textContent =
+						'Copied ' + file.path + ' contents to the clipboard.';
+			},
+		);
+		copy.disabled = file.content === undefined;
+		if (copy.disabled)
+			copy.title =
+				'Text contents are unavailable for this file; download it instead.';
+		const download = this.toolbarButton(
+			toolbar,
+			'download',
+			'Download file',
+			() => {
+				const link = this.containerEl.ownerDocument.createElement('a');
+				const url =
+					file.resourceUrl ??
+					URL.createObjectURL(
+						new Blob([file.content!], { type: 'text/plain' }),
+					);
+				link.href = url;
 				link.download = file.name;
 				link.click();
-				URL.revokeObjectURL(link.href);
-				link.remove();
-			}
-		});
-		this.toolbarButton(toolbar, 'wrap-text', 'Toggle word wrap', () => {
-			this.wrap = !this.wrap;
-			this.update();
-		});
-		this.toolbarButton(toolbar, 'code-2', 'Toggle raw view', () => {
-			this.raw = !this.raw;
-			this.update();
-		});
-		const preview = this.containerEl.querySelector<HTMLElement>('.exerciser-preview')!;
+				if (!file.resourceUrl) URL.revokeObjectURL(url);
+				if (this.status)
+					this.status.textContent =
+						'Requested download of ' + file.path + '.';
+			},
+		);
+		download.disabled = !file.resourceUrl && file.content === undefined;
+		if (download.disabled)
+			download.title =
+				'This source file is unavailable. Refresh the preview after restoring it.';
+		const wrap = this.toolbarButton(
+			toolbar,
+			'wrap-text',
+			'Wrap long lines',
+			() => {
+				this.wrap = !this.wrap;
+				this.update();
+			},
+		);
+		wrap.setAttribute('aria-pressed', String(this.wrap));
+		const raw = this.toolbarButton(
+			toolbar,
+			'code-2',
+			'Raw text view',
+			() => {
+				this.raw = !this.raw;
+				this.update();
+			},
+		);
+		raw.setAttribute('aria-pressed', String(this.raw));
+		raw.disabled = file.kind !== 'text';
+		const preview =
+			this.containerEl.querySelector<HTMLElement>('.exerciser-preview')!;
 		preview.empty();
+		preview.setAttribute('aria-label', file.path);
 		if (file.kind === 'text') {
-			if (this.raw) preview.createEl('pre', { cls: 'exerciser-raw', text: file.content ?? '' });
-			else renderHighlightedCode(preview, file, this.exercise);
+			if (this.raw)
+				preview.createEl('pre', {
+					cls: 'exerciser-raw',
+					text: file.content ?? '',
+				});
+			else renderHighlightedCode(preview, file, exercise);
 		} else renderMedia(preview, file);
 		this.renderNotes();
 		void this.renderOutput();
-		this.containerEl.querySelectorAll<HTMLElement>('.exerciser-tree button').forEach((button) =>
-			button.toggleClass('is-active', button.dataset.path === this.selected),
-		);
+		this.restoreFocus(focus);
 	}
-
-	private toolbarButton(container: HTMLElement, icon: string, label: string, action: () => void | Promise<void>) {
-		const button = container.createEl('button', { attr: { 'aria-label': label, title: label } });
-		setIcon(button, icon);
-		button.addEventListener('click', () => void action());
+	private toolbarButton(
+		container: HTMLElement,
+		icon: string,
+		label: string,
+		action: () => void | Promise<void>,
+	): HTMLButtonElement {
+		const button = container.createEl('button', {
+			attr: { 'aria-label': label, title: label },
+		});
+		button.dataset.focusKey = label;
+		setIcon(button.createSpan({ attr: { 'aria-hidden': 'true' } }), icon);
+		button.addEventListener('click', () => {
+			void this.run(button, action);
+		});
+		return button;
 	}
-
-	private renderNotes() {
-		const target = this.containerEl.querySelector<HTMLElement>('.exerciser-notes')!;
+	private renderNotes(): void {
+		const target =
+			this.containerEl.querySelector<HTMLElement>('.exerciser-notes')!;
 		target.empty();
-		this.exercise!.manifest.annotations
-			.filter((item) => item.source === this.selected)
-			.forEach((item) => target.createEl('p', { text: `ⓘ L${item.line} · ${item.text}` }));
-		const highlight = this.exercise!.manifest.highlights.find((item) => item.source === this.selected);
-		highlight?.ranges.forEach((range, index) => {
-			if (!range.note) return;
-			const note = target.createEl('p', {
-				text: `${String.fromCodePoint(0x2460 + index)} Lines ${range.lines} · ${range.note}`,
-			});
-			if (range.accent) note.style.color = range.accent;
+		this.exercise!.manifest.annotations.filter(
+			(item) => item.source === this.selected,
+		).forEach((item) =>
+			target.createEl('p', { text: `ⓘ L${item.line} · ${item.text}` }),
+		);
+		this.exercise!.manifest.highlights.find(
+			(item) => item.source === this.selected,
+		)?.ranges.forEach((range) => {
+			if (range.note) {
+				const note = target.createEl('p', {
+					text: `Lines ${range.lines} · ${range.note}`,
+				});
+				if (range.accent) note.style.color = range.accent;
+			}
 		});
 		target.toggleClass('is-empty', !target.childElementCount);
 	}
-
-	private async outputContent(example: ExerciseOutputExample) {
-		if (example['content-file']) {
-			try {
-				return await this.host.app.vault.adapter.read(
-					`${this.exercise!.root}/${example['content-file']}`,
-				);
-			} catch {
-				return example.fallback ?? '';
-			}
-		}
-		return example.content ?? example.fallback ?? '';
-	}
-
-	private async renderOutput() {
-		const target = this.containerEl.querySelector<HTMLElement>('.exerciser-output')!;
+	private async renderOutput(): Promise<void> {
+		const focus = this.focusKey();
+		const revision = ++this.outputRevision;
+		const exercise = this.exercise!;
+		const selected = this.selected;
+		const target =
+			this.containerEl.querySelector<HTMLElement>('.exerciser-output')!;
+		const association = exercise.manifest.outputs.find(
+			(item) => item.source === selected,
+		);
 		target.empty();
-		const association = this.exercise!.manifest.outputs.find((item) => item.source === this.selected);
 		target.toggleClass('is-empty', !association);
 		if (!association) return;
-		let active = 0;
-		const render = async () => {
-			target.empty();
-			const header = target.createDiv('exerciser-output-heading');
-			header.createEl('strong', { text: association.heading ?? 'Expected output' });
-			const help = header.createEl('button', { text: '?', attr: { title: '○ stdout — ordinary output\n› stdin — user input\n! Stderr — error output' } });
-			help.setAttribute('aria-label', 'Terminal marker help');
-			const compare = header.createEl('button', { text: 'Compare output' });
-			setIcon(compare, 'columns-2');
-			const example = association.examples[active]!;
-			const content = await this.outputContent(example);
-			compare.addEventListener('click', () => new ComparisonModal(this.host.app, content).open());
-			if (association.examples.length > 1) {
-				const tabs = target.createDiv('exerciser-output-tabs');
-				association.examples.forEach((item, index) => {
-					const tab = tabs.createEl('button', { text: item.label ?? `Example ${index + 1}` });
-					tab.toggleClass('is-active', index === active);
-					tab.addEventListener('click', () => {
-						active = index;
-						void render();
-					});
+		const active = Math.min(
+			this.examples.get(selected) ?? 0,
+			association.examples.length - 1,
+		);
+		const header = target.createDiv('exerciser-output-heading');
+		header.createEl('strong', {
+			text: association.heading ?? 'Expected output',
+		});
+		this.captionButton(header, 'columns-2', 'Compare output', (button) =>
+			this.host.openComparison(exercise.name, selected, active, button),
+		);
+		if (association.examples.length > 1) {
+			const tabs = target.createDiv('exerciser-output-tabs');
+			association.examples.forEach((example, index) => {
+				const tab = tabs.createEl('button', {
+					text: example.label ?? `Example ${index + 1}`,
+					attr: { 'aria-pressed': String(index === active) },
 				});
-			}
-			target.createEl('code', { cls: 'exerciser-output-path', text: association.source });
-			if (example.type === 'file' && example.file) {
-				const abstract = this.host.app.vault.getAbstractFileByPath(`${this.exercise!.root}/${example.file}`);
-				if (abstract instanceof TFile) {
-					renderMedia(target, {
-						path: example.file,
-						name: abstract.name,
-						size: abstract.stat.size,
-						extension: abstract.extension,
-						kind: viewerKindForExtension(abstract.extension),
-						resourceUrl: this.host.app.vault.getResourcePath(abstract),
-					});
-				} else if (example.fallback) target.createEl('pre', { text: example.fallback });
-			} else {
-				const terminal = target.createEl('pre', { cls: `exerciser-terminal type-${example.type}` });
-				content.split('\n').forEach((line) => {
-					const marker = /^\[(stdout|stdin|stderr)\]\s?/.exec(line);
-					const stream = marker?.[1] ?? (example.type === 'stderr' ? 'stderr' : 'stdout');
+				tab.dataset.focusKey = 'example:' + index;
+				tab.toggleClass('is-active', index === active);
+				tab.addEventListener('click', () => {
+					this.examples.set(selected, index);
+					void this.renderOutput();
+				});
+			});
+		}
+		const loading = target.createEl('p', {
+			text: 'Loading expected output…',
+			attr: { role: 'status' },
+		});
+		this.restoreFocus(focus);
+		try {
+			const example = association.examples[active]!;
+			const expected = await resolveExpectedOutput(
+				this.host.app,
+				exercise,
+				example,
+			);
+			if (
+				!this.alive ||
+				revision !== this.outputRevision ||
+				!target.isConnected
+			)
+				return;
+			loading.remove();
+			target.createEl('code', {
+				cls: 'exerciser-output-path',
+				text: expected.source,
+			});
+			if (expected.state === 'unavailable')
+				target.createEl('p', {
+					text: 'Expected output unavailable: ' + expected.issue,
+					attr: { role: 'status' },
+				});
+			else if (expected.state === 'media')
+				renderMedia(target, expected.file);
+			else if (expected.text === '')
+				target.createEl('p', {
+					text: 'Expected output is intentionally empty.',
+					attr: { role: 'status' },
+				});
+			else if (example.type === 'raw' || expected.fallback)
+				target.createEl('pre', {
+					cls: 'exerciser-terminal',
+					text: expected.text,
+				});
+			else {
+				target.createEl('p', {
+					cls: 'exerciser-muted',
+					text: 'Markers: ○ output · › input · ! Errors. Compare uses the exact expected text.',
+				});
+				const terminal = target.createEl('pre', {
+					cls: `exerciser-terminal type-${example.type}`,
+				});
+				const lines = expected.text.split('\n');
+				if (lines.at(-1) === '') lines.pop();
+				for (const line of lines) {
+					const stream =
+						/^\[(stdout|stdin|stderr)\]\s?/.exec(line)?.[1] ??
+						(example.type === 'stderr' ? 'stderr' : 'stdout');
 					terminal.createSpan({
-						cls: `stream-${stream}`,
+						cls: 'stream-' + stream,
 						text: `${stream === 'stdin' ? '› stdin  ' : stream === 'stderr' ? '! stderr ' : '○ stdout '}${line.replace(/^\[(stdout|stdin|stderr)\]\s?/, '')}\n`,
 					});
-				});
+				}
 			}
-		};
-		await render();
+		} catch (error) {
+			if (this.alive && revision === this.outputRevision)
+				loading.textContent =
+					'Expected output unavailable: ' +
+					String(error) +
+					'. Refresh the preview to retry.';
+		}
+	}
+	onunload(): void {
+		this.alive = false;
+		this.revision++;
+		if (this.refreshTimer !== null)
+			this.containerEl.ownerDocument.defaultView?.clearTimeout(
+				this.refreshTimer,
+			);
+		this.clear();
+		this.containerEl.removeClass(
+			'obsidian-exerciser-viewer',
+			'exerciser-viewer-0-1-1-preview-2',
+		);
+		this.containerEl.removeAttribute('aria-busy');
 	}
 }
 
@@ -478,7 +757,10 @@ export const registerExerciseBlock = (
 ) => {
 	const fence = parse(source);
 	if (!fence) {
-		element.createDiv({ cls: 'exerciser-state', text: 'Invalid exercise path' });
+		element.createDiv({
+			cls: 'exerciser-state',
+			text: 'Invalid exercise placement. Use exercise, an optional entrypoint and boolean word-wrap; check that paths stay inside the project.',
+		});
 		return;
 	}
 	context.addChild(new ExerciseViewerChild(element, host, fence));

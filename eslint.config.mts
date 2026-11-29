@@ -7,6 +7,7 @@ export default defineConfig(
 		'node_modules',
 		'dist',
 		'esbuild.config.mjs',
+		'scripts/**',
 		'version-bump.mjs',
 		'versions.json',
 		'main.js',
@@ -29,4 +30,11 @@ export default defineConfig(
 		},
 	},
 	...obsidianmd.configs.recommended,
+	{
+		files: ['test/settings-note.test.ts'],
+		rules: {
+			// Default and custom configuration paths are deliberate fixture inputs.
+			'obsidianmd/hardcoded-config-path': 'off',
+		},
+	},
 );

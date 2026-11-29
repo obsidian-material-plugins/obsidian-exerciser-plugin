@@ -1,9 +1,8 @@
-export type ExerciseLayout = 'ide' | 'dropdown';
 export type OutputType = 'normal' | 'stderr' | 'raw' | 'file';
 
 export interface ExerciseFenceConfig {
 	exercise: string;
-	layout: ExerciseLayout;
+
 	entrypoint?: string;
 	'word-wrap': boolean;
 }
@@ -55,7 +54,6 @@ export interface ExerciseManifest {
 
 export interface ExerciserPluginData {
 	ignoreRuleProvisioned: boolean;
-	destinationNoticeShown: boolean;
 }
 
 export type ExerciseFileSource = 'paste' | 'computer';
@@ -79,7 +77,16 @@ export interface ViewerFile {
 	name: string;
 	size: number;
 	extension: string;
-	kind: 'text' | 'image' | 'audio' | 'video' | 'pdf' | 'binary' | 'oversized';
+	kind:
+		| 'text'
+		| 'image'
+		| 'audio'
+		| 'video'
+		| 'pdf'
+		| 'binary'
+		| 'oversized'
+		| 'unavailable';
 	content?: string;
 	resourceUrl?: string;
+	issue?: string;
 }
