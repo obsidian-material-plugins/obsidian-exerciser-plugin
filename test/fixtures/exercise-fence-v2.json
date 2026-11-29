@@ -1,0 +1,60 @@
+{
+	"contract": "exercise-fence/v2",
+	"cases": [
+		{
+			"id": "minimal",
+			"valid": true,
+			"input": {
+				"exercise": "hello-world"
+			}
+		},
+		{
+			"id": "complete",
+			"valid": true,
+			"input": {
+				"exercise": "_template-1",
+				"entrypoint": "src/Main.java",
+				"word-wrap": false
+			}
+		},
+		{
+			"id": "traversing-name",
+			"valid": false,
+			"input": {
+				"exercise": "../secret"
+			}
+		},
+		{
+			"id": "traversing-entrypoint",
+			"valid": false,
+			"input": {
+				"exercise": "hello",
+				"entrypoint": "../../secret"
+			}
+		},
+		{
+			"id": "unknown-field",
+			"valid": false,
+			"input": {
+				"exercise": "hello",
+				"unexpected": true
+			}
+		},
+		{
+			"id": "typed-wrap",
+			"valid": false,
+			"input": {
+				"exercise": "hello",
+				"word-wrap": "false"
+			}
+		},
+		{
+			"id": "typed-entrypoint",
+			"valid": false,
+			"input": {
+				"exercise": "hello",
+				"entrypoint": 7
+			}
+		}
+	]
+}

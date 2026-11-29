@@ -47,23 +47,31 @@ annotations:
 		expect(manifest.annotations[0]?.['inject-into-export']).toBe(true);
 	});
 
-	it('supports both layouts and traversal-safe paths', () => {
-		expect(parseFence('exercise: hello-world\nlayout: dropdown\nentrypoint: src/Main.java\nword-wrap: false')).toEqual({
+	it('supports an initial file, wrapping and traversal-safe paths', () => {
+		expect(
+			parseFence(
+				'exercise: hello-world\nentrypoint: src/Main.java\nword-wrap: false',
+			),
+		).toEqual({
 			exercise: 'hello-world',
-			layout: 'dropdown',
+
 			entrypoint: 'src/Main.java',
 			'word-wrap': false,
 		});
 		expect(normalizeExerciseName('../escape')).toBeNull();
 		expect(normalizeRelativePath('../escape.txt')).toBeNull();
-		expect(parseFence('exercise: hello\nentrypoint: ../../secret')).toBeNull();
+		expect(
+			parseFence('exercise: hello\nentrypoint: ../../secret'),
+		).toBeNull();
 	});
 
 	it('accepts underscore-prefixed template exercises without accepting paths', () => {
-		expect(normalizeExerciseName('_template-exercise-1')).toBe('_template-exercise-1');
+		expect(normalizeExerciseName('_template-exercise-1')).toBe(
+			'_template-exercise-1',
+		);
 		expect(parseFence('exercise: _template-exercise-1')).toEqual({
 			exercise: '_template-exercise-1',
-			layout: 'ide',
+
 			entrypoint: undefined,
 			'word-wrap': true,
 		});
@@ -75,12 +83,20 @@ annotations:
 
 	it('uses 50 MB for absent or malformed root settings', () => {
 		expect(parsePreviewLimit('')).toBe(DEFAULT_PREVIEW_LIMIT_BYTES);
-		expect(parsePreviewLimit('---\nexercise-preview-size-limit: enormous\n---')).toBe(DEFAULT_PREVIEW_LIMIT_BYTES);
-		expect(parsePreviewLimit('---\nexercise-preview-size-limit: 2 MB\n---')).toBe(2 * 1024 * 1024);
+		expect(
+			parsePreviewLimit(
+				'---\nexercise-preview-size-limit: enormous\n---',
+			),
+		).toBe(DEFAULT_PREVIEW_LIMIT_BYTES);
+		expect(
+			parsePreviewLimit('---\nexercise-preview-size-limit: 2 MB\n---'),
+		).toBe(2 * 1024 * 1024);
 	});
 
 	it('rejects missing and unsupported manifest versions', () => {
 		expect(() => parseManifest('files: {}')).toThrow('version missing');
-		expect(() => parseManifest('version: 2\nfiles: {}')).toThrow('version 2');
+		expect(() => parseManifest('version: 2\nfiles: {}')).toThrow(
+			'version 2',
+		);
 	});
 });

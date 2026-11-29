@@ -1,8 +1,8 @@
 {
 	"id": "exerciser",
 	"name": "Exerciser",
-	"version": "0.2.2",
-	"minAppVersion": "1.5.0",
+	"version": "0.3.0",
+	"minAppVersion": "1.13.0",
 	"description": "Create and preview read-only programming exercise projects, then copy them to a local working folder.",
 	"author": "Material Plugins",
 	"authorUrl": "https://github.com/obsidian-material-plugins",

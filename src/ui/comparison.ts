@@ -1,55 +1,162 @@
+import { createSettingsSurface } from '@obsidian-material-plugins/obsidian-ui';
+import type { SettingsSurface } from '@obsidian-material-plugins/obsidian-ui';
 import { App, Modal, Setting } from 'obsidian';
+import { compareOutput } from '../expected-output';
+import type { ExpectedOutput } from '../expected-output';
 
 const visible = (value: string) =>
-	value.replace(/ /g, '·').replace(/\t/g, '⇥').replace(/\r/g, '␍').replace(/\n/g, '↵\n');
+	value
+		.replace(/ /g, '·')
+		.replace(/\t/g, '⇥')
+		.replace(/\r/g, '␍')
+		.replace(/\n/g, '↵\n');
 
 export class ComparisonModal extends Modal {
 	private actual = '';
-	private readonly expected: string;
-
-	constructor(app: App, expected: string) {
+	private surface: SettingsSurface<Setting> | null = null;
+	private revision = 0;
+	private readonly origin: HTMLElement | null;
+	constructor(
+		app: App,
+		private readonly readExpected: () => Promise<ExpectedOutput>,
+	) {
 		super(app);
-		this.expected = expected;
+		this.origin = activeDocument.activeElement as HTMLElement | null;
 	}
-
-	onOpen() {
+	onOpen(): void {
 		this.setTitle('Compare output');
-		this.contentEl.createEl('p', {
-			text: 'Spaces, punctuation, capitalization, and line endings count.',
-			cls: 'exerciser-muted',
+		this.modalEl.addClass('exerciser-comparison-0-1-1-preview-2');
+		const surface = createSettingsSurface(this.contentEl, {
+			Setting,
+			description:
+				'Compare text with Windows and Unix line endings treated alike. Spaces, punctuation, case and the final newline still count.',
 		});
-		const fields = this.contentEl.createDiv('exerciser-comparison-inputs');
-		const expectedField = fields.createEl('label');
-		expectedField.createEl('strong', { text: 'Expected' });
-		expectedField.createEl('textarea', { attr: { readonly: 'true' }, text: this.expected });
-		const actualField = fields.createEl('label');
-		actualField.createEl('strong', { text: 'Your output' });
-		const actual = actualField.createEl('textarea', {
-			attr: { placeholder: 'Paste your program output here…' },
+		this.surface = surface;
+		const source = surface.row({ name: 'Expected source' });
+		const sourceState = source.setting.descEl.createDiv({
+			text: 'Loading current expected output…',
 		});
-		actual.addEventListener('input', () => (this.actual = actual.value));
-		const result = this.contentEl.createEl('pre', { cls: 'exerciser-diff' });
-		new Setting(this.contentEl)
-			.addButton((button) => button.setButtonText('Close').onClick(() => this.close()))
-			.addButton((button) =>
-				button.setCta().setButtonText('Compare').onClick(() => {
-					result.replaceChildren();
-					if (this.expected === this.actual) {
-						result.createSpan({ text: 'No differences found.' });
-						return;
-					}
-					result.createSpan({
-						cls: 'exerciser-diff-expected',
-						text: `− Expected\n${visible(this.expected)}\n`,
+		const fields = surface.element.createDiv('exerciser-comparison-inputs');
+		const expectedLabel = fields.createEl('label');
+		expectedLabel.createEl('strong', { text: 'Expected output' });
+		const expectedArea = expectedLabel.createEl('textarea', {
+			attr: {
+				readonly: 'true',
+				'aria-label': 'Expected output',
+				tabindex: '-1',
+			},
+		});
+		const actualLabel = fields.createEl('label');
+		actualLabel.createEl('strong', { text: 'Your output' });
+		const actualArea = actualLabel.createEl('textarea', {
+			attr: {
+				placeholder: 'Paste your program output here…',
+				'aria-label': 'Your output',
+			},
+		});
+		actualArea.value = this.actual;
+		actualArea.addEventListener('input', () => {
+			this.actual = actualArea.value;
+			result.textContent =
+				'Your output changed. Compare again for a current result.';
+			diff.empty();
+		});
+		const result = surface.element.createEl('p', {
+			attr: { role: 'status', 'aria-live': 'polite' },
+		});
+		const diff = surface.element.createEl('pre', { cls: 'exerciser-diff' });
+		const actions = surface.row({ name: 'Text comparison' });
+		actions.setting.settingEl.addClass('exerciser-commit-row');
+		let pending = false;
+		const update = async (compare: boolean, restoreFocus = true) => {
+			if (pending || this.surface !== surface) return;
+			pending = true;
+			const revision = ++this.revision;
+			refresh.setDisabled(true);
+			commit.setDisabled(true);
+			actualArea.disabled = true;
+			result.textContent = 'Reading the current expected source…';
+			try {
+				const expected = await this.readExpected();
+				if (this.surface !== surface || revision !== this.revision)
+					return;
+				source.setContext({ source: expected.source });
+				expectedArea.value =
+					expected.state === 'text' ? expected.text : '';
+				sourceState.textContent =
+					expected.state === 'text'
+						? (expected.fallback
+								? 'Authored fallback text. '
+								: '') +
+							(expected.text === ''
+								? 'Expected output is intentionally empty.'
+								: 'Current expected text is shown below.')
+						: expected.state === 'media'
+							? 'This expected file has no text to compare.'
+							: expected.issue;
+				diff.empty();
+				const outcome = compareOutput(expected, this.actual);
+				result.textContent =
+					compare || outcome.state === 'unavailable'
+						? outcome.message
+						: 'Expected source refreshed. Your pasted output is retained.';
+				if (
+					compare &&
+					outcome.state === 'different' &&
+					expected.state === 'text'
+				) {
+					diff.createSpan({
+						text: '− Expected\n' + visible(expectedArea.value) + '\n',
 					});
-					result.createSpan({
-						cls: 'exerciser-diff-actual',
-						text: `+ Your output\n${visible(this.actual)}\n`,
+					diff.createSpan({
+						text: '+ Your output\n' + visible(this.actual),
 					});
-					if (!this.expected.endsWith('\n') || !this.actual.endsWith('\n')) {
-						result.createSpan({ text: '∅ missing final newline' });
-					}
-				}),
-			);
+				}
+			} catch (error) {
+				if (this.surface === surface && revision === this.revision) {
+					expectedArea.value = '';
+					source.setContext();
+					sourceState.textContent =
+						'The current expected source is unavailable.';
+					diff.empty();
+					result.textContent =
+						'Expected output unavailable: ' +
+						(error instanceof Error
+							? error.message
+							: String(error)) +
+						' Your pasted output is retained; refresh to retry.';
+				}
+			} finally {
+				pending = false;
+				if (this.surface === surface) {
+					refresh.setDisabled(false);
+					commit.setDisabled(false);
+					actualArea.disabled = false;
+					if (restoreFocus)
+						(compare ? commit : refresh).button.buttonEl.focus({
+							preventScroll: true,
+						});
+				}
+			}
+		};
+		actions.addAction({ label: 'Close', run: () => this.close() });
+		const refresh = actions.addAction({
+			label: 'Refresh expected source',
+			run: () => update(false),
+		});
+		const commit = actions.addAction({
+			label: 'Compare text',
+			run: () => update(true),
+		});
+		commit.button.buttonEl.addClass('mod-cta');
+		void update(false, false);
+	}
+	onClose(): void {
+		this.revision++;
+		this.surface?.dispose();
+		this.surface = null;
+		this.contentEl.empty();
+		if (this.origin?.isConnected)
+			this.origin.focus({ preventScroll: true });
 	}
 }
